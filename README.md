@@ -1,3 +1,5 @@
+[English](README.en.md) | 简体中文
+
 # Pant Web Downloader
 
 自托管的局域网百度网盘下载站：用轻量 Web 界面管理百度网盘文件与下载队列，由低功耗 Linux / Termux 主机分片拉取，并直接通过 SMB2 写入目标 Windows 共享目录。
