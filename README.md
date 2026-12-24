@@ -2,6 +2,8 @@
 
 # Pant Web Downloader
 
+项目主页：[https://pant-web-downloader.chuantu.de/](https://pant-web-downloader.chuantu.de/)
+
 自托管的局域网百度网盘下载站：用轻量 Web 界面管理百度网盘文件与下载队列，由低功耗 Linux / Termux 主机分片拉取，并直接通过 SMB2 写入目标 Windows 共享目录。
 
 > 本项目与百度官方无关，仅供个人在可信局域网内备份、下载自己有权访问的文件。请遵守百度网盘服务条款及当地法律，不要用于传播侵权内容。请勿将本服务直接暴露到公网。

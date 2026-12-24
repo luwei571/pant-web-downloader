@@ -2,6 +2,8 @@
 
 # Pant Web Downloader
 
+Project page: [https://pant-web-downloader.chuantu.de/](https://pant-web-downloader.chuantu.de/)
+
 A self-hosted, LAN-only Baidu Netdisk download station: manage Baidu Netdisk files and download queues through a lightweight web interface. A low-power Linux / Termux host fetches files in ranged chunks and writes them directly to a target Windows share over SMB2.
 
 > This project is not affiliated with Baidu. It is intended only for backing up and downloading files you are authorized to access on a trusted local network. Please comply with Baidu Netdisk's terms of service and applicable laws, and do not use it to distribute infringing content. Do not expose this service directly to the public internet.
