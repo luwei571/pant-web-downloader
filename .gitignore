@@ -1,0 +1,39 @@
+# Runtime state and secrets
+smb-credentials.json
+auth_token.txt
+jobs.json
+jobs.json.tmp
+server.pid
+log/
+bin/
+config/*
+!config/smb-credentials.example.json
+pant-web/
+downloads/
+*.pantmp
+*.part
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Go build outputs
+pant/pant
+pant/out/
+pant/output/
+*.exe
+*.syso
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.bak
+*.bak-*
+*.bak-ui*
+*.swp
+*.tmp
+.env

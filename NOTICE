@@ -1,0 +1,35 @@
+Pant Web Downloader
+Copyright 2026 Pant Web Downloader contributors
+
+This repository is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Original parts:
+- `server.py`: Python web shell, job queue, SMB relay scheduler, offline cache
+  fallback, authentication and embedded web UI.
+- `start-baidu.sh`, configuration examples, documentation and security notes.
+
+Third-party / derived work:
+- `pant/` contains a modified copy of pan-tools (`pant`):
+    pan-tools (pant)
+    Copyright 2026 pan-tools Contributors
+    https://github.com/qwerprog/pan-tools
+    Licensed under the Apache License, Version 2.0 (see pant/LICENSE and pant/NOTICE).
+  pan-tools is derived from and includes components originally developed by:
+    - iikira/BaiduPCS-Go (Copyright 2016-2020 iikira, Apache License 2.0)
+    - qjfoidnh/BaiduPCS-Go (https://github.com/qjfoidnh/BaiduPCS-Go,
+      Copyright 2018-2026 qjfoidnh, Apache License 2.0)
+
+Significant modifications in this repository:
+- Added the `relay` command to `pant` for chunked Range downloads written
+  directly to an SMB2 share at explicit offsets, with intra-part resume,
+  fine-grained progress events, automatic SMB reconnect, disk-free probing
+  (`-probe-free`) and optional local cache fallback when SMB is unavailable.
+- Added the Python web shell (`server.py`) providing access-token
+  authentication, QR-code login wrapper, directory browsing, share/path job
+  creation, ordered download queue, background MD5 verification, cache status
+  reporting and a responsive embedded web interface.
+- Removed environment-specific host names, addresses, paths and device labels
+  from runtime defaults and user-facing text for public distribution.
+
+"Baidu" and "Baidu Netdisk" are trademarks of their respective owner. This
+project is not affiliated with or endorsed by Baidu.
