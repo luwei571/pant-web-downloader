@@ -2,6 +2,13 @@
 
 ## v5.2.0 (2027-01-01)
 
+### Security
+
+- Upgraded vulnerable Go dependencies: `golang.org/x/crypto` to `v0.53.0`,
+  `golang.org/x/net` to `v0.56.0`, `golang.org/x/text` to `v0.39.0`,
+  `golang.org/x/sync` to `v0.21.0`, `golang.org/x/sys` to `v0.46.0`, and
+  `golang.org/x/term` to `v0.44.0`.
+
 ### Added
 
 - Direct-link download jobs (`type: "direct"`): probe file name and size via
