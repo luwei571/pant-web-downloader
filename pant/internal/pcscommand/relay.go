@@ -23,9 +23,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -646,28 +648,66 @@ func RunRelay(opt RelayOptions) error {
 		return nil
 	}
 
-	// 1) 网盘 meta
-	pcs := GetBaiduPCS()
-	meta, pcsErr := pcs.FilesDirectoriesMeta(opt.NetdiskPath)
-	if pcsErr != nil {
-		return fmt.Errorf("获取网盘文件信息失败: %v", pcsErr)
+	// 1) 元数据：网盘文件走 PCS；http(s) 直链则探测大小/文件名并直接 Range 拉取
+	var (
+		size        int64
+		fileName    string
+		netdiskMD5  string
+		partSize    = opt.PartSize
+		fetchRange  func(off, length int64, write func([]byte, int64) error) error
+		isDirect    bool
+		directRange bool
+	)
+	lowerSrc := strings.ToLower(strings.TrimSpace(opt.NetdiskPath))
+	if strings.HasPrefix(lowerSrc, "http://") || strings.HasPrefix(lowerSrc, "https://") {
+		isDirect = true
+		dm, derr := probeDirectURL(opt.NetdiskPath)
+		if derr != nil {
+			return fmt.Errorf("解析直链失败: %w", derr)
+		}
+		size = dm.Size
+		fileName = dm.Name
+		directRange = dm.SupportsRange
+		// 服务器不支持 Range 时退化为单段下载，避免每个分片都重读前缀
+		if !directRange && size > 0 {
+			partSize = size
+		}
+		fetchRange = func(off, length int64, write func([]byte, int64) error) error {
+			return relayFetchRangeDirect(opt.NetdiskPath, off, length, write)
+		}
+	} else {
+		pcs := GetBaiduPCS()
+		meta, pcsErr := pcs.FilesDirectoriesMeta(opt.NetdiskPath)
+		if pcsErr != nil {
+			return fmt.Errorf("获取网盘文件信息失败: %v", pcsErr)
+		}
+		if meta == nil {
+			return errors.New("网盘文件信息为空")
+		}
+		if meta.Isdir {
+			return errors.New("relay 仅支持单个文件，不支持目录")
+		}
+		size = meta.Size
+		fileName = meta.Filename
+		netdiskMD5 = meta.MD5
+		fetchRange = func(off, length int64, write func([]byte, int64) error) error {
+			return pcs.DownloadFile(opt.NetdiskPath, func(downloadURL string, jar http.CookieJar) error {
+				return relayFetchRange(downloadURL, jar, off, length, write)
+			})
+		}
 	}
-	if meta == nil {
-		return errors.New("网盘文件信息为空")
+	if partSize <= 0 {
+		partSize = 16 * 1024 * 1024
 	}
-	if meta.Isdir {
-		return errors.New("relay 仅支持单个文件，不支持目录")
-	}
-	size := meta.Size
-	partSize := opt.PartSize
 	totalParts := 0
 	if size > 0 {
 		totalParts = int((size + partSize - 1) / partSize)
 	}
 	relayEmit(map[string]interface{}{
-		"type": "meta", "size": size, "md5": meta.MD5, "name": meta.Filename,
+		"type": "meta", "size": size, "md5": netdiskMD5, "name": fileName,
 		"total_parts": totalParts, "part_size": partSize, "dest": destRel, "final": finalRel,
 		"start_part": opt.StartPart, "start_offset": opt.StartOffset,
+		"direct": isDirect, "direct_range": directRange,
 		"cache_enabled": strings.TrimSpace(opt.CacheDir) != "", "cache_dir": opt.CacheDir,
 	})
 
@@ -687,12 +727,12 @@ func RunRelay(opt RelayOptions) error {
 		}
 		if fi, serr := smb.sh.Stat(checkRel); serr == nil && !fi.IsDir() && fi.Size() == size {
 			// 最终文件已就位：只做尺寸回读 + MD5 校验
-			return verifyAndComplete(smb.sh, checkRel, size, meta.MD5, opt.VerifyMD5, totalParts)
+			return verifyAndComplete(smb.sh, checkRel, size, netdiskMD5, opt.VerifyMD5, totalParts)
 		}
 		if fi, derr := smb.sh.Stat(destRel); derr != nil || fi.IsDir() || fi.Size() != size {
 			return fmt.Errorf("续传状态异常：分片已全部标为完成，但目标文件与临时文件都不完整（final=%s dest=%s）", finalRel, destRel)
 		}
-		return promoteAndVerify(smb.sh, destRel, finalRel, size, meta.MD5, opt.VerifyMD5, totalParts)
+		return promoteAndVerify(smb.sh, destRel, finalRel, size, netdiskMD5, opt.VerifyMD5, totalParts)
 	}
 
 	// 本地缓存（可选）
@@ -928,19 +968,17 @@ func RunRelay(opt RelayOptions) error {
 			smbWriteFailed := false
 			startAt := off + resume
 			need := length - resume
-			lastErr = pcs.DownloadFile(opt.NetdiskPath, func(downloadURL string, jar http.CookieJar) error {
-				return relayFetchRange(downloadURL, jar, startAt, need, func(buf []byte, pos int64) error {
-					if werr := smb.WriteAt(buf, pos); werr != nil {
-						smbWriteFailed = true
-						return fmt.Errorf("SMB 偏移写入失败 (offset=%d): %w", pos, werr)
-					}
-					resume = pos - off + int64(len(buf))
-					relayEmit(map[string]interface{}{
-						"type": "progress", "part": i, "total_parts": totalParts,
-						"part_offset": resume, "part_len": length, "done": resume >= length,
-					})
-					return nil
+			lastErr = fetchRange(startAt, need, func(buf []byte, pos int64) error {
+				if werr := smb.WriteAt(buf, pos); werr != nil {
+					smbWriteFailed = true
+					return fmt.Errorf("SMB 偏移写入失败 (offset=%d): %w", pos, werr)
+				}
+				resume = pos - off + int64(len(buf))
+				relayEmit(map[string]interface{}{
+					"type": "progress", "part": i, "total_parts": totalParts,
+					"part_offset": resume, "part_len": length, "done": resume >= length,
 				})
+				return nil
 			})
 			if lastErr == nil {
 				return resume, false, nil
@@ -967,19 +1005,17 @@ func RunRelay(opt RelayOptions) error {
 			startLocal := e.Base + e.Bytes
 			startAt := off + startLocal
 			need := length - startLocal
-			lastErr = pcs.DownloadFile(opt.NetdiskPath, func(downloadURL string, jar http.CookieJar) error {
-				return relayFetchRange(downloadURL, jar, startAt, need, func(buf []byte, pos int64) error {
-					if cache.availableBytes() < int64(len(buf)) {
-						cacheFull = true
-						return errRelayCacheFull
-					}
-					if _, werr := cache.appendBytes(i, buf); werr != nil {
-						localErr = werr
-						return werr
-					}
-					emitCache("caching", false, reason, i, e)
-					return nil
-				})
+			lastErr = fetchRange(startAt, need, func(buf []byte, pos int64) error {
+				if cache.availableBytes() < int64(len(buf)) {
+					cacheFull = true
+					return errRelayCacheFull
+				}
+				if _, werr := cache.appendBytes(i, buf); werr != nil {
+					localErr = werr
+					return werr
+				}
+				emitCache("caching", false, reason, i, e)
+				return nil
 			})
 			if cacheFull {
 				return true, nil
@@ -1159,7 +1195,7 @@ func RunRelay(opt RelayOptions) error {
 	smb.f = nil
 
 	// 5)~7) 重命名为最终文件 → 回读大小校验 → 回读 MD5 校验
-	return promoteAndVerify(smb.sh, destRel, finalRel, size, meta.MD5, opt.VerifyMD5, totalParts)
+	return promoteAndVerify(smb.sh, destRel, finalRel, size, netdiskMD5, opt.VerifyMD5, totalParts)
 }
 
 // promoteAndVerify 把完整的临时文件重命名为最终文件，然后做大小与（可选）MD5 回读校验。
@@ -1313,6 +1349,243 @@ func relayFetchRange(downloadURL string, jar http.CookieJar, off, length int64, 
 			if rerr == io.EOF {
 				if remaining > 0 {
 					return fmt.Errorf("响应提前结束: 还差 %d 字节", remaining)
+				}
+				break
+			}
+			return rerr
+		}
+	}
+	return nil
+}
+
+// ===== http(s) 直链模式（不经过百度网盘，直接 Range 拉取并写入 SMB） =====
+
+const directUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) PantWebDownloader/5.2"
+
+type directMeta struct {
+	Size          int64
+	Name          string
+	SupportsRange bool
+}
+
+func probeDirectURL(rawURL string) (*directMeta, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	u, uerr := url.Parse(rawURL)
+	if uerr != nil || u == nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil, errors.New("仅支持 http/https 直链")
+	}
+	client := &http.Client{Timeout: 45 * time.Second}
+	size := int64(-1)
+	supports := false
+	name := ""
+
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", directUserAgent)
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("Range", "bytes=0-0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		supports = true
+		cr := resp.Header.Get("Content-Range")
+		if i := strings.LastIndex(cr, "/"); i >= 0 {
+			total := strings.TrimSpace(cr[i+1:])
+			if total != "*" {
+				if n, perr := strconv.ParseInt(total, 10, 64); perr == nil && n >= 0 {
+					size = n
+				}
+			}
+		}
+		name = directFilename(resp.Header.Get("Content-Disposition"), u)
+		_, _ = io.CopyN(io.Discard, resp.Body, 1)
+	case http.StatusOK:
+		if cl := strings.TrimSpace(resp.Header.Get("Content-Length")); cl != "" {
+			if n, perr := strconv.ParseInt(cl, 10, 64); perr == nil && n >= 0 {
+				size = n
+			}
+		}
+		name = directFilename(resp.Header.Get("Content-Disposition"), u)
+	case http.StatusRequestedRangeNotSatisfiable:
+		cr := resp.Header.Get("Content-Range")
+		if i := strings.LastIndex(cr, "/"); i >= 0 {
+			if n, perr := strconv.ParseInt(strings.TrimSpace(cr[i+1:]), 10, 64); perr == nil && n == 0 {
+				size = 0
+				supports = true
+			}
+		}
+		if size < 0 {
+			return nil, errors.New("直链返回 HTTP 416（链接可能已失效）")
+		}
+	default:
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 240))
+		txt := strings.TrimSpace(strings.ReplaceAll(string(snippet), "\n", " "))
+		if len(txt) > 120 {
+			txt = txt[:120]
+		}
+		resp.Body.Close()
+		return nil, fmt.Errorf("直链返回 HTTP %d %s", resp.StatusCode, txt)
+	}
+	resp.Body.Close()
+
+	if size < 0 {
+		// 有些服务器不回应 Range，但 HEAD 会返回 Content-Length
+		hreq, herr := http.NewRequest(http.MethodHead, rawURL, nil)
+		if herr == nil {
+			hreq.Header.Set("User-Agent", directUserAgent)
+			hreq.Header.Set("Accept", "*/*")
+			if hresp, herr2 := client.Do(hreq); herr2 == nil {
+				if hresp.StatusCode == http.StatusOK {
+					if cl := strings.TrimSpace(hresp.Header.Get("Content-Length")); cl != "" {
+						if n, perr := strconv.ParseInt(cl, 10, 64); perr == nil && n >= 0 {
+							size = n
+						}
+					}
+				}
+				if name == "" {
+					name = directFilename(hresp.Header.Get("Content-Disposition"), u)
+				}
+				hresp.Body.Close()
+			}
+		}
+	}
+	if size < 0 {
+		return nil, errors.New("无法获取直链文件大小（服务器未返回 Content-Length）")
+	}
+	if name == "" {
+		name = directFallbackName(u)
+	}
+	return &directMeta{Size: size, Name: name, SupportsRange: supports}, nil
+}
+
+func directFilename(cd string, u *url.URL) string {
+	cd = strings.TrimSpace(cd)
+	if cd != "" {
+		lower := strings.ToLower(cd)
+		if idx := strings.Index(lower, "filename*="); idx >= 0 {
+			raw := cd[idx+len("filename*="):]
+			if semi := strings.Index(raw, ";"); semi >= 0 {
+				raw = raw[:semi]
+			}
+			raw = strings.Trim(strings.TrimSpace(raw), "\"")
+			if q := strings.Index(raw, "''"); q >= 0 {
+				raw = raw[q+2:]
+			}
+			if dec, err := url.PathUnescape(raw); err == nil {
+				if clean := sanitizeDirectName(dec); clean != "" {
+					return clean
+				}
+			}
+		}
+		if idx := strings.Index(lower, "filename="); idx >= 0 {
+			raw := cd[idx+len("filename="):]
+			if semi := strings.Index(raw, ";"); semi >= 0 {
+				raw = raw[:semi]
+			}
+			raw = strings.Trim(strings.TrimSpace(raw), "\"")
+			if dec, err := url.PathUnescape(raw); err == nil {
+				if clean := sanitizeDirectName(dec); clean != "" {
+					return clean
+				}
+			}
+		}
+	}
+	return directFallbackName(u)
+}
+
+func directFallbackName(u *url.URL) string {
+	if u == nil {
+		return "direct.bin"
+	}
+	p := strings.TrimRight(u.EscapedPath(), "/")
+	seg := p
+	if i := strings.LastIndex(seg, "/"); i >= 0 {
+		seg = seg[i+1:]
+	}
+	if dec, err := url.PathUnescape(seg); err == nil {
+		seg = dec
+	}
+	seg = sanitizeDirectName(seg)
+	if seg == "" {
+		seg = "direct.bin"
+	}
+	return seg
+}
+
+func sanitizeDirectName(name string) string {
+	name = strings.TrimSpace(name)
+	name = strings.ReplaceAll(name, "\\", "_")
+	name = strings.ReplaceAll(name, "/", "_")
+	name = strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 {
+			return -1
+		}
+		return r
+	}, name)
+	name = strings.Trim(name, ". ")
+	if r := []rune(name); len(r) > 150 {
+		name = string(r[:150])
+	}
+	return name
+}
+
+func relayFetchRangeDirect(rawURL string, off, length int64, write func([]byte, int64) error) error {
+	if length <= 0 {
+		return nil
+	}
+	client := &http.Client{Timeout: 35 * time.Minute}
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", directUserAgent)
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, off+length-1))
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		// 正常分片响应
+	case http.StatusOK:
+		if off > 0 {
+			if _, err := io.CopyN(io.Discard, resp.Body, off); err != nil {
+				return fmt.Errorf("直链不支持 Range，跳过前缀失败: %w", err)
+			}
+		}
+	default:
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+		return fmt.Errorf("直链 Range 请求失败: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+	}
+	buf := make([]byte, 256*1024)
+	pos := off
+	remaining := length
+	for remaining > 0 {
+		want := int64(len(buf))
+		if want > remaining {
+			want = remaining
+		}
+		n, rerr := resp.Body.Read(buf[:want])
+		if n > 0 {
+			if werr := write(buf[:n], pos); werr != nil {
+				return werr
+			}
+			pos += int64(n)
+			remaining -= int64(n)
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				if remaining > 0 {
+					return fmt.Errorf("直链响应提前结束: 还差 %d 字节", remaining)
 				}
 				break
 			}

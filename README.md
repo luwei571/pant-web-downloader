@@ -12,7 +12,9 @@
 
 - **分片中转直写**：`pant relay` 按 16 MiB 分段 Range 拉取网盘文件，逐块按偏移写入 SMB2 共享上的 `.pantmp`，全部完成后校验大小并原子重命名；本机不落大临时文件。
 - **段内断点续传**：失败、取消或服务重启后，从已写字节 / 下一段继续，不重复下载已完成分片。
-- **下载队列**：支持分享链接（自动转存到网盘中转目录）和网盘路径两种来源；支持排队、暂停、继续、上移 / 下移、取消、续传重试。
+- **下载队列**：支持分享链接（自动转存到网盘中转目录）、网盘路径、HTTP/HTTPS 直链和磁力链接四种来源；支持排队、暂停、继续、上移 / 下移、取消、续传重试。
+- **直链下载**：支持一次提交多条 HTTP/HTTPS 直链，自动探测文件名与大小，复用 `pant relay` 分片直写、断点续传和空间预检；服务器不支持 Range 时自动退化为单段下载。
+- **磁力下载**：由本机 `aria2c`（JSON-RPC）下载到本地暂存目录，完成后通过 `pant smb-put` 按清单断点搬运到目标共享并计算本地 MD5；暂存空间不足会提前停止并保留进度。
 - **异步 MD5**：下载完成后在后台回读远端文件计算 MD5，不阻塞队列中的下一个任务。
 - **SMB 离线缓存回退**：目标主机 SMB 暂时不可用时，自动把后续数据缓存到本机可用空间（例如 `/cache`）；SMB 恢复后按偏移回写并清理缓存，缓存满时等待恢复而不是丢进度。
 - **空间预检**：开工前通过 SMB `Statfs` 检查目标共享剩余空间，避免传到一半才失败（已处理 `go-smb2` 分配单元换算）。
@@ -32,15 +34,20 @@ flowchart LR
     subgraph HOST["低功耗 Linux / Termux 主机"]
         S["server.py<br/>访问口令 · 队列 · 进度 · 缓存管理"]
         P["pant relay<br/>Range 拉取 · 分片写入 · 断点续传"]
+        A["aria2c（可选）<br/>磁力下载本地暂存"]
+        U["pant smb-put<br/>暂存文件断点搬运"]
         C[("可选本地缓存<br/>SMB 离线时回退")]
         S -->|"子进程 + JSON 事件"| P
+        S -->|"JSON-RPC"| A
+        S -->|"子进程 + 清单"| U
         P -.->|"SMB 离线"| C
     end
 
     B -->|"HTTP :8097"| S
     P -->|"SMB2 直写 .pantmp"| W
+    U -->|"SMB2 写入暂存文件"| W
     C -.->|"SMB 恢复后回写"| W
-    P -->|"HTTPS"| BD["百度网盘"]
+    P -->|"HTTPS"| BD["百度网盘 / HTTP 直链"]
 ```
 
 一个下载任务的生命周期：
@@ -48,9 +55,10 @@ flowchart LR
 1. Web 外壳创建任务并写入 `jobs.json`。
 2. 若来源是分享链接，先调用 `pant transfer` 转存到网盘中转目录（默认 `/BaiduDownloads`）。
 3. 递归列出目标文件，预检目标共享剩余空间。
-4. 逐文件调用 `pant relay`：分段下载并直接写入 `BaiduNetdiskDownloads/.../<file>.pantmp`；每完成一段更新进度。
+4. 逐文件调用 `pant relay`：分段下载并直接写入 `BaiduNetdiskDownloads/.../<file>.pantmp`；每完成一段更新进度。直链任务同样复用此流程。
 5. 文件写完后重命名为最终文件名，后台线程回读计算 MD5；随后处理下一个文件。
-6. 全部文件完成后清理本机缓存目录（失败 / 取消的任务保留缓存，便于续传重试）。
+6. 磁力任务先由 `aria2c` 下载到本机暂存目录，完成后按清单调用 `pant smb-put` 断点搬运到目标共享，并计算本地 MD5。
+7. 全部文件完成后清理本机缓存目录（失败 / 取消的任务保留缓存，便于续传重试）。
 
 ## 仓库结构
 
@@ -59,7 +67,7 @@ flowchart LR
 | [`server.py`](server.py) | Python 标准库实现的 Web 外壳：HTTP 服务、鉴权、任务队列、分片中转调度、缓存回退、内嵌前端页面 |
 | [`start-baidu.sh`](start-baidu.sh) | 幂等启动脚本（Termux / Linux） |
 | [`config/smb-credentials.example.json`](config/smb-credentials.example.json) | SMB 凭据与远端目录配置模板 |
-| [`pant/`](pant/) | 随仓库分发的 `pan-tools` 源码副本（Apache-2.0），新增 `relay` 子命令 |
+| [`pant/`](pant/) | 随仓库分发的 `pan-tools` 源码副本（Apache-2.0），新增 `relay`、`smb-put` 子命令 |
 | [`SECURITY.md`](SECURITY.md) | 安全策略与部署加固清单 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 版本记录 |
 | [`NOTICE`](NOTICE) | 上游归属与修改说明 |
@@ -69,6 +77,7 @@ flowchart LR
 - 下载主机：Linux 或 Termux（armv7 / arm64 / x86_64 均可），建议至少 256 MB 可用内存；需要 Python 3.10+。
 - 编译 `pant`：Go 1.25+，纯 Go 依赖，`CGO_ENABLED=0` 即可交叉编译。
 - 目标端：支持 SMB2/3 的共享目录，并对配置的账号授予读写权限。
+- 磁力下载：需要本机安装 `aria2c`（Termux 为 `pkg install aria2`，Linux 使用发行版包管理器安装），并预留足够的本机暂存空间。
 - 首次登录需要一个已安装百度网盘 App 的手机扫码。
 
 ## 快速开始
@@ -85,7 +94,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ../bin/pant .
 cd ..
 ```
 
-> 不要直接使用上游 `pan-tools` 的预编译二进制或一键安装脚本：本项目依赖仓库内 `pant/` 新增的 `relay` 子命令（以及 `-probe-free`、`-cache-dir` 等参数）。
+> 不要直接使用上游 `pan-tools` 的预编译二进制或一键安装脚本：本项目依赖仓库内 `pant/` 新增的 `relay`、`smb-put` 子命令（以及 `-probe-free`、`-cache-dir` 等参数）。
 
 ### 2. 安装到运行目录
 
@@ -143,7 +152,7 @@ curl -s http://127.0.0.1:8097/api/health
 
 1. 输入访问口令。首次启动未设置 `BAIDU_SHELL_TOKEN` 时，口令会自动生成到 `~/baidu-pcs/auth_token.txt`（权限 0600）。
 2. 点击左下角“扫码登录”，生成二维码并用百度网盘 App 扫码。
-3. 在文件列表中浏览目录，可直接下载单个文件、勾选批量下载或下载当前目录；也可以在“新建下载任务”中粘贴分享链接或网盘路径。
+3. 在文件列表中浏览目录，可直接下载单个文件、勾选批量下载或下载当前目录；也可以在“新建下载任务”中选择“百度网盘 / 直链下载 / 磁力下载”创建任务。
 
 ## 配置项
 
@@ -167,6 +176,9 @@ curl -s http://127.0.0.1:8097/api/health
 | `BAIDU_RELAY_CACHE_RESERVE_MB` | `200` | 缓存分区最小预留空间（MiB） |
 | `BAIDU_MAX_PARALLEL` | `1` | 并行 worker 数量（1–4）；受百度账号 / IP 限速影响，默认串行更稳 |
 | `BAIDU_JOBS_RETENTION_DAYS` | `7` | 清理历史任务记录的默认天数 |
+| `PANT_MAGNET_DIR` | 空（自动选择） | 磁力下载本地暂存根目录；留空时依次尝试 `/cache/termux/pant-magnet`、`<应用目录>/tmp/magnet`、`$HOME/pant-magnet` 中可用空间最大的目录 |
+| `PANT_MAGNET_IDLE_TIMEOUT` | `1800` | 磁力任务无进度超时（秒） |
+| `PANT_MAGNET_RESERVE_MB` | `64` | 磁力暂存分区保留的最小可用空间（MiB） |
 
 ## HTTP API 概览
 
@@ -174,13 +186,13 @@ curl -s http://127.0.0.1:8097/api/health
 
 | 方法与路径 | 说明 |
 | --- | --- |
-| `GET /api/health` | 版本、登录状态、分片大小、缓存与空间信息（无需认证） |
+| `GET /api/health` | 版本、登录状态、分片大小、缓存、aria2 可用性与空间信息（无需认证） |
 | `POST /api/auth/login` | 提交 `{ "password": "..." }`，成功后下发 `pant_auth` Cookie |
 | `POST /api/auth/logout` | 退出访问验证 |
 | `GET /api/files?path=/` | 列出网盘目录 |
 | `GET /api/jobs` | 列出任务（含进度、文件级信息、缓存状态） |
 | `GET /api/jobs/<id>` | 查询单个任务 |
-| `POST /api/jobs` | 新建任务：`{ "type": "share", "url": "...", "pwd": "...", "verify_md5": true }` 或 `{ "type": "path", "path": "/xxx" }` |
+| `POST /api/jobs` | 新建任务：`{ "type": "share", "url": "...", "pwd": "...", "verify_md5": true }`、`{ "type": "path", "path": "/xxx" }`、`{ "type": "direct", "url": "https://..." }`（多条直链按行提交）或 `{ "type": "magnet", "url": "magnet:?xt=..." }` |
 | `POST /api/jobs/<id>/cancel` | 取消排队 / 进行中的任务（已写分片保留） |
 | `POST /api/jobs/<id>/retry` | 失败或已取消的任务续传重试 |
 | `POST /api/jobs/<id>/pause` | 暂停排队中的任务 |
@@ -212,11 +224,13 @@ curl -s http://127.0.0.1:8097/api/health
 | 目标共享空间不足 | 检查 `remote_dir` 所在磁盘剩余空间与 `BAIDU_PREFLIGHT_MARGIN_MB` 预留值 |
 | SMB 断线 | 任务会自动重试；启用缓存时暂存本机并在恢复后回写，页面会显示缓存状态 |
 | 下载很慢或失败 | 可能是百度账号或出口 IP 限速；保持 `BAIDU_MAX_PARALLEL=1`，稍后重试，避免频繁重建任务 |
+| 磁力任务提示未安装 aria2c | 在下载主机安装 aria2（Termux：`pkg install aria2`），确认 `aria2c` 在 `PATH` 中后重试 |
+| 磁力任务提示暂存空间不足 | 释放本机空间，或通过 `PANT_MAGNET_DIR` 指定容量更大的暂存目录 |
 | 页面仍是旧样式 | 强制刷新浏览器缓存（`Ctrl+F5`） |
 
 ## 版本
 
-当前版本：`v5.1.0`。变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
+当前版本：`v5.2.0`。变更记录见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ## 致谢与许可
 

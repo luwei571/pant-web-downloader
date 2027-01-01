@@ -12,7 +12,9 @@ A self-hosted, LAN-only Baidu Netdisk download station: manage Baidu Netdisk fil
 
 - **Chunked relay with direct writes**: `pant relay` fetches files in 16 MiB ranged chunks, writes each chunk by offset to a `.pantmp` file on the SMB2 share, then verifies the final size and atomically renames it. No large temporary file is written on the local host.
 - **In-chunk resumable downloads**: after a failure, cancellation, or service restart, downloads resume from the last written byte / next chunk without re-downloading completed chunks.
-- **Download queue**: supports both share links (automatically transferred into a Netdisk relay folder) and Netdisk paths; supports queuing, pausing, resuming, moving up/down, cancelling, and resumable retries.
+- **Download queue**: supports share links (automatically transferred into a Netdisk relay folder), Netdisk paths, HTTP/HTTPS direct links, and magnet links; supports queuing, pausing, resuming, moving up/down, cancelling, and resumable retries.
+- **Direct-link downloads**: submit one or more HTTP/HTTPS direct links; file name and size are probed automatically, then the transfer reuses `pant relay` chunked direct writes, resume support, and free-space preflight. Servers without Range support fall back to a single part.
+- **Magnet downloads**: downloads to local staging with `aria2c` (JSON-RPC), then uploads to the target share through `pant smb-put` using a resumable manifest and local MD5 verification; insufficient staging space stops early and preserves progress.
 - **Asynchronous MD5**: after a download completes, the remote file is read back in the background to compute its MD5 without blocking the next queued job.
 - **SMB offline cache fallback**: when the target host's SMB share is temporarily unavailable, subsequent data is cached in available local space (for example `/cache`). Once SMB recovers, cached data is written back by offset and cleaned up; if the cache fills up, the job waits for recovery instead of losing progress.
 - **Free-space preflight**: before starting, the target share's free space is checked via SMB `Statfs` to avoid failing halfway through a transfer (including handling of `go-smb2` allocation-unit conversion).
@@ -32,15 +34,20 @@ flowchart LR
     subgraph HOST["Low-power Linux / Termux host"]
         S["server.py<br/>Access token · Queue · Progress · Cache management"]
         P["pant relay<br/>Range fetch · Chunk writes · Resume"]
+        A["aria2c (optional)<br/>Local magnet staging"]
+        U["pant smb-put<br/>Resumable staged upload"]
         C[("Optional local cache<br/>Fallback when SMB is offline")]
         S -->|"Subprocess + JSON events"| P
+        S -->|"JSON-RPC"| A
+        S -->|"Subprocess + manifest"| U
         P -.->|"SMB offline"| C
     end
 
     B -->|"HTTP :8097"| S
     P -->|"SMB2 direct write to .pantmp"| W
+    U -->|"SMB2 staged file writes"| W
     C -.->|"Write back after SMB recovers"| W
-    P -->|"HTTPS"| BD["Baidu Netdisk"]
+    P -->|"HTTPS"| BD["Baidu Netdisk / HTTP direct links"]
 ```
 
 Lifecycle of a download job:
@@ -48,9 +55,10 @@ Lifecycle of a download job:
 1. The web shell creates a job and writes it to `jobs.json`.
 2. If the source is a share link, it first calls `pant transfer` to save the files into the Netdisk relay directory (default `/BaiduDownloads`).
 3. Recursively lists the target files and checks free space on the target share.
-4. Calls `pant relay` file by file: downloads in chunks and writes directly to `BaiduNetdiskDownloads/.../<file>.pantmp`; progress is updated after each chunk.
+4. Calls `pant relay` file by file: downloads in chunks and writes directly to `BaiduNetdiskDownloads/.../<file>.pantmp`; progress is updated after each chunk. Direct-link jobs reuse the same pipeline.
 5. Once a file is complete, renames it to its final name and computes MD5 in a background thread by reading it back; then moves on to the next file.
-6. After all files finish, cleans up the local cache directory (failed / cancelled jobs keep their cache for resumable retries).
+6. Magnet jobs first download to local staging with `aria2c`, then call `pant smb-put` with a manifest to transfer to the target share with resume support and local MD5 calculation.
+7. After all files finish, cleans up the local cache directory (failed / cancelled jobs keep their cache for resumable retries).
 
 ## Repository layout
 
@@ -59,7 +67,7 @@ Lifecycle of a download job:
 | [`server.py`](server.py) | Web shell implemented with the Python standard library: HTTP server, authentication, job queue, chunked relay scheduling, cache fallback, and embedded frontend |
 | [`start-baidu.sh`](start-baidu.sh) | Idempotent startup script (Termux / Linux) |
 | [`config/smb-credentials.example.json`](config/smb-credentials.example.json) | Template for SMB credentials and remote directory configuration |
-| [`pant/`](pant/) | Source copy of `pan-tools` distributed with the repository (Apache-2.0), with an added `relay` subcommand |
+| [`pant/`](pant/) | Source copy of `pan-tools` distributed with the repository (Apache-2.0), with added `relay` and `smb-put` subcommands |
 | [`SECURITY.md`](SECURITY.md) | Security policy and deployment hardening checklist |
 | [`CHANGELOG.md`](CHANGELOG.md) | Version history |
 | [`NOTICE`](NOTICE) | Upstream attribution and modification notes |
@@ -69,6 +77,7 @@ Lifecycle of a download job:
 - Download host: Linux or Termux (armv7 / arm64 / x86_64), at least 256 MB of available memory recommended; Python 3.10+ required.
 - Building `pant`: Go 1.25+, pure Go dependencies, cross-compilation works with `CGO_ENABLED=0`.
 - Target: an SMB2/3-capable share with read/write permissions granted to the configured account.
+- Magnet downloads: `aria2c` must be installed on the download host (`pkg install aria2` on Termux, or your distro package on Linux), and sufficient local staging space is required.
 - First login requires a phone with the Baidu Netdisk app installed to scan a QR code.
 
 ## Quick start
@@ -85,7 +94,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ../bin/pant .
 cd ..
 ```
 
-> Do not use prebuilt binaries or one-line install scripts from upstream `pan-tools`: this project depends on the `relay` subcommand added in this repository's `pant/` directory (as well as options such as `-probe-free` and `-cache-dir`).
+> Do not use prebuilt binaries or one-line install scripts from upstream `pan-tools`: this project depends on the `relay` and `smb-put` subcommands added in this repository's `pant/` directory (as well as options such as `-probe-free` and `-cache-dir`).
 
 ### 2. Install to the runtime directory
 
@@ -143,7 +152,7 @@ Open `http://<download-host-ip>:8097/` in a browser:
 
 1. Enter the access token. If `BAIDU_SHELL_TOKEN` is not set on first start, a token is generated automatically at `~/baidu-pcs/auth_token.txt` (mode 0600).
 2. Click "扫码登录" (QR login) in the lower-left corner, then scan the generated QR code with the Baidu Netdisk app.
-3. Browse directories in the file list to download a single file, select files for batch download, or download the current directory. You can also paste a share link or Netdisk path under "新建下载任务" (New download job).
+3. Browse directories in the file list to download a single file, select files for batch download, or download the current directory. Under "新建下载任务" (New download job), choose Baidu Netdisk, Direct link, or Magnet to create a job.
 
 ## Configuration
 
@@ -167,6 +176,9 @@ In addition to `PANT_WEB_DIR` (used by the startup script), the following enviro
 | `BAIDU_RELAY_CACHE_RESERVE_MB` | `200` | Minimum free space reserved on the cache partition (MiB) |
 | `BAIDU_MAX_PARALLEL` | `1` | Number of parallel workers (1–4); because of Baidu account / IP rate limits, serial is more reliable by default |
 | `BAIDU_JOBS_RETENTION_DAYS` | `7` | Default number of days before finished job records are cleaned up |
+| `PANT_MAGNET_DIR` | Empty (auto-select) | Local staging root for magnet downloads; when empty, picks the directory with the most free space among `/cache/termux/pant-magnet`, `<app-dir>/tmp/magnet`, and `$HOME/pant-magnet` |
+| `PANT_MAGNET_IDLE_TIMEOUT` | `1800` | No-progress timeout for magnet downloads in seconds |
+| `PANT_MAGNET_RESERVE_MB` | `64` | Minimum free space reserved on the magnet staging partition (MiB) |
 
 ## HTTP API overview
 
@@ -174,13 +186,13 @@ Except for `/api/health` and `/api/auth/*`, all endpoints require a valid access
 
 | Method and path | Description |
 | --- | --- |
-| `GET /api/health` | Version, login status, chunk size, cache and space information (no authentication required) |
+| `GET /api/health` | Version, login status, chunk size, cache status, aria2 availability, and space information (no authentication required) |
 | `POST /api/auth/login` | Submit `{ "password": "..." }`; on success sets the `pant_auth` cookie |
 | `POST /api/auth/logout` | Sign out of access verification |
 | `GET /api/files?path=/` | List a Netdisk directory |
 | `GET /api/jobs` | List jobs (including progress, file-level information, and cache status) |
 | `GET /api/jobs/<id>` | Query a single job |
-| `POST /api/jobs` | Create a job: `{ "type": "share", "url": "...", "pwd": "...", "verify_md5": true }` or `{ "type": "path", "path": "/xxx" }` |
+| `POST /api/jobs` | Create a job: `{ "type": "share", "url": "...", "pwd": "...", "verify_md5": true }`, `{ "type": "path", "path": "/xxx" }`, `{ "type": "direct", "url": "https://..." }` (multiple direct links separated by newlines), or `{ "type": "magnet", "url": "magnet:?xt=..." }` |
 | `POST /api/jobs/<id>/cancel` | Cancel a queued / running job (already written chunks are kept) |
 | `POST /api/jobs/<id>/retry` | Retry a failed or cancelled job from where it stopped |
 | `POST /api/jobs/<id>/pause` | Pause a queued job |
@@ -212,11 +224,13 @@ For more details, see [`SECURITY.md`](SECURITY.md).
 | Target share is out of space | Check free space on the disk containing `remote_dir` and the `BAIDU_PREFLIGHT_MARGIN_MB` reserve |
 | SMB disconnection | Jobs retry automatically; when caching is enabled, data is staged locally and written back after recovery, and the page shows cache status |
 | Downloads are slow or failing | Baidu account or egress IP rate limiting is likely; keep `BAIDU_MAX_PARALLEL=1`, retry later, and avoid recreating jobs too frequently |
+| Magnet job says aria2c is not installed | Install aria2 on the download host (`pkg install aria2` on Termux), make sure `aria2c` is on `PATH`, then retry |
+| Magnet job reports insufficient staging space | Free local space, or point `PANT_MAGNET_DIR` to a larger staging directory |
 | The page still shows old styles | Force-refresh the browser cache (`Ctrl+F5`) |
 
 ## Version
 
-Current version: `v5.1.0`. See [`CHANGELOG.md`](CHANGELOG.md) for the changelog.
+Current version: `v5.2.0`. See [`CHANGELOG.md`](CHANGELOG.md) for the changelog.
 
 ## Acknowledgements and license
 

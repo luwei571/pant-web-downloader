@@ -23,11 +23,16 @@ Significant modifications in this repository:
 - Added the `relay` command to `pant` for chunked Range downloads written
   directly to an SMB2 share at explicit offsets, with intra-part resume,
   fine-grained progress events, automatic SMB reconnect, disk-free probing
-  (`-probe-free`) and optional local cache fallback when SMB is unavailable.
+  (`-probe-free`), optional local cache fallback when SMB is unavailable, and
+  HTTP/HTTPS direct-link downloads.
+- Added the `smb-put` command to `pant` for resumable batch transfer of locally
+  staged files (such as magnet downloads) to an SMB2 share with local MD5
+  calculation and JSON progress events.
 - Added the Python web shell (`server.py`) providing access-token
-  authentication, QR-code login wrapper, directory browsing, share/path job
-  creation, ordered download queue, background MD5 verification, cache status
-  reporting and a responsive embedded web interface.
+  authentication, QR-code login wrapper, directory browsing, share/path/direct/
+  magnet job creation, ordered download queue, magnet staging via aria2c,
+  background MD5 verification, cache status reporting and a responsive
+  embedded web interface.
 - Removed environment-specific host names, addresses, paths and device labels
   from runtime defaults and user-facing text for public distribution.
 

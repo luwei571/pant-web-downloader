@@ -12,6 +12,7 @@ pant-web/
 downloads/
 *.pantmp
 *.part
+tmp/
 
 # Python
 __pycache__/

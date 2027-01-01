@@ -1,5 +1,34 @@
 # Changelog
 
+## v5.2.0 (2027-01-01)
+
+### Added
+
+- Direct-link download jobs (`type: "direct"`): probe file name and size via
+  HTTP Range/HEAD, then reuse `pant relay` for chunked Range downloads written
+  directly to SMB2 with resume support, disk-free preflight, and automatic
+  single-part fallback when the server does not support Range.
+- Magnet download jobs (`type: "magnet"`): download to local staging with
+  `aria2c` JSON-RPC (automatic staging-directory selection, disk-space checks,
+  progress/speed reporting), then transfer to the target share with
+  `pant smb-put` using a resumable manifest and local MD5 verification.
+- New `pant smb-put` subcommand for resumable batch transfer of locally staged
+  files to an SMB2 share with offset writes, truncation, flush, atomic rename,
+  and JSON progress events.
+- Web UI tabs for Baidu Netdisk, direct-link, and magnet jobs, with
+  multi-line input support for direct links and magnet URIs.
+- `/api/health` reports `aria2_available`, `aria2_bin`, and spool free space.
+
+### Changed
+
+- Updated embedded web UI to `v5.2.0` (Baidu-style file manager, direct-link
+  and magnet task forms, progress display, and responsive layout).
+- Added `PANT_MAGNET_DIR`, `PANT_MAGNET_IDLE_TIMEOUT`, and
+  `PANT_MAGNET_RESERVE_MB` configuration variables.
+- Retained the sanitized public defaults and `BAIDU_WORKDIR_ROOT` /
+  `BAIDU_SPOOL_DIR` configuration variables from `v5.1.0`.
+- Added `aria2c` as an optional runtime dependency for magnet jobs.
+
 ## v5.1.0 (2026-12-24)
 
 ### Added

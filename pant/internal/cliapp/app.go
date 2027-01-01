@@ -127,6 +127,7 @@ func NewApp(version string) *cli.App {
 	cmds = append(cmds, transferCommands(app)...)
 	cmds = append(cmds, cloudCommands(app)...)
 	cmds = append(cmds, relayCommands(app)...)
+	cmds = append(cmds, smbPutCommands(app)...)
 	cmds = append(cmds, systemCommands(app)...)
 	attachUsageErrorHandler(cmds)
 	app.Commands = cmds
